@@ -1,15 +1,16 @@
 # Apache-WebServer
 
-Proyecto sencillo y listo para producción básica que permite instalar, configurar e iniciar automáticamente un servidor web HTTP con **Apache2** en cualquier distribución Linux basada en **Debian** o **Ubuntu**, escuchando en `0.0.0.0:80` y sirviendo una página minimalista configurable.
+Proyecto sencillo y listo para desplegar un servidor web HTTP con **Apache** en **Amazon Linux 2023** (incluyendo `2023.12.20261127`) y en distribuciones Linux basadas en **Debian** o **Ubuntu**, escuchando en `0.0.0.0:80` y sirviendo una página minimalista configurable.
 
 ## Características
 
-- **Apache2 HTTP puro**: escucha en el puerto TCP `80` sobre todas las interfaces (`0.0.0.0:80`), sin HTTPS ni certificados SSL.
-- **Acceso abierto**: configurado con `Require all granted` para aceptar conexiones desde cualquier dirección IP (sujeto a red y firewall).
+- **Compatibilidad multi-distro**: detecta automáticamente **Amazon Linux 2023** (`dnf` + servicio `httpd`) y **Debian/Ubuntu** (`apt-get` + servicio `apache2`).
+- **Apache HTTP puro**: escucha en el puerto TCP `80` sobre todas las interfaces (`0.0.0.0:80`), sin HTTPS ni certificados SSL.
+- **Acceso abierto**: configurado con `Require all granted` para aceptar conexiones desde cualquier dirección IP (sujeto a red, Security Groups de AWS y firewall).
 - **Instalación automatizada e idempotente**: `install.sh` puede ejecutarse múltiples veces sin duplicar configuraciones ni generar errores.
-- **Detección de conflictos**: si el puerto `80` ya está ocupado por otro proceso distinto de Apache2, informa exactamente qué proceso lo utiliza.
+- **Detección de conflictos**: si el puerto `80` ya está ocupado por otro proceso distinto de Apache (`httpd` / `apache2`), informa exactamente qué proceso lo utiliza.
 - **Página minimalista configurable**: fondo blanco, texto negro grande y centrado; muestra `"Servidor 1"` por defecto y se puede cambiar fácilmente a `"Servidor 2"`, `"Servidor 3"`, etc.
-- **Verificación rápida**: `status.sh` muestra el estado del servicio, puerto de escucha, direcciones IP de la máquina y prueba HTTP local con `curl`.
+- **Verificación rápida**: `status.sh` muestra el estado del servicio (`httpd` o `apache2`), puerto de escucha, direcciones IP de la máquina y prueba HTTP local con `curl`.
 
 ## Estructura del proyecto
 
@@ -24,24 +25,26 @@ Apache-WebServer/
 
 ## Requisitos
 
-- Sistema operativo Linux basado en **Debian** o **Ubuntu**.
+- Sistema operativo **Amazon Linux 2023** (por ejemplo `2023.12.20261127`) o **Debian/Ubuntu**.
 - Permisos de administrador (`root` o `sudo`).
-- Puerto TCP `80` libre (o ya utilizado por `apache2`).
-- Conexión a internet para instalar paquetes con `apt-get` si Apache2 aún no está instalado.
+- Puerto TCP `80` libre (o ya utilizado por `httpd`/`apache2`).
+- Conexión a internet / repositorios para instalar `httpd` (`dnf`) o `apache2` (`apt-get`) si aún no está instalado.
 
 ## Procedimiento de instalación y uso
 
 1. **Clonar el repositorio:**
 
 ```bash
-git clone URL_DEL_REPOSITORIO
+git clone https://github.com/Tonydiazz12/ServidorWebApache.git
 ```
 
 2. **Entrar al directorio del proyecto:**
 
 ```bash
-cd Apache-WebServer
+cd ServidorWebApache/Apache-WebServer
 ```
+
+*(Si clonaste directamente la carpeta `Apache-WebServer`, entra con `cd Apache-WebServer`.)*
 
 3. **Dar permisos de ejecución a los scripts:**
 
@@ -63,7 +66,7 @@ sudo ./install.sh
 
 6. **Acceder desde un navegador:**
 
-Abre cualquiera de las direcciones IP mostradas por `install.sh` o `status.sh`:
+Abre cualquiera de las direcciones IP mostradas por `install.sh` o `status.sh` (por ejemplo, la IP pública de tu instancia EC2):
 
 ```text
 http://IP_DEL_SERVIDOR
@@ -96,4 +99,5 @@ Cambia el texto dentro de `<title>` y `<h1 id="server-name">` en `index.html` y 
 ## Solución de problemas
 
 - **El puerto 80 está ocupado:** si otro servicio (por ejemplo `nginx`) usa el puerto 80, `install.sh` mostrará el proceso responsable. Detén o deshabilita ese servicio antes de reintentar.
-- **No se puede acceder desde otra máquina:** verifica las reglas de firewall locales (por ejemplo `sudo ufw allow 80/tcp` si UFW está activo) y las reglas de seguridad de tu red o proveedor en la nube.
+- **No se puede acceder desde internet (AWS EC2):** asegúrate de que el **Security Group** de la instancia permita tráfico entrante TCP en el **puerto 80** (`0.0.0.0/0`) y, si usas firewall en el sistema operativo, habilita el puerto 80.
+- **Amazon Linux 2023 sin `git`:** si la instancia es nueva, instala git primero con `sudo dnf install -y git`.

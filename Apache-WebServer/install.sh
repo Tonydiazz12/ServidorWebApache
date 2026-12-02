@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ==============================================================================
 # Apache-WebServer - Script de instalación automatizada e idempotente
-# Compatible con distribuciones Linux basadas en Debian y Ubuntu.
+# Compatible con Amazon Linux 2023 (incluyendo 2023.12.20261127) y Debian/Ubuntu.
 # ==============================================================================
 
 # Texto por defecto mostrado en la página web.
@@ -18,11 +18,23 @@ SOURCE_HTML="${SCRIPT_DIR}/index.html"
 WEB_ROOT="/var/www/html"
 TARGET_HTML="${WEB_ROOT}/index.html"
 
-APACHE_PORTS_CONF="/etc/apache2/ports.conf"
-APACHE_SITE_NAME="apache-webserver.conf"
-APACHE_SITE_AVAIL="/etc/apache2/sites-available/${APACHE_SITE_NAME}"
-APACHE_GLOBAL_CONF_NAME="apache-webserver-servername.conf"
-APACHE_GLOBAL_CONF="/etc/apache2/conf-available/${APACHE_GLOBAL_CONF_NAME}"
+# Variables dependientes de la distribución (se rellenan en check_os)
+OS_FAMILY=""
+APACHE_PKG=""
+APACHE_SERVICE=""
+APACHE_PROC=""
+
+# Debian/Ubuntu
+APACHE2_PORTS_CONF="/etc/apache2/ports.conf"
+APACHE2_SITE_NAME="apache-webserver.conf"
+APACHE2_SITE_AVAIL="/etc/apache2/sites-available/${APACHE2_SITE_NAME}"
+APACHE2_GLOBAL_CONF_NAME="apache-webserver-servername.conf"
+APACHE2_GLOBAL_CONF="/etc/apache2/conf-available/${APACHE2_GLOBAL_CONF_NAME}"
+
+# Amazon Linux 2023
+HTTPD_MAIN_CONF="/etc/httpd/conf/httpd.conf"
+HTTPD_SITE_CONF="/etc/httpd/conf.d/apache-webserver.conf"
+HTTPD_SERVERNAME_CONF="/etc/httpd/conf.d/apache-webserver-servername.conf"
 
 # Colores (solo si la salida es una terminal interactiva)
 if [[ -t 1 ]]; then
@@ -48,7 +60,8 @@ usage() {
     cat <<EOF
 Uso: sudo ./install.sh [OPCIONES] [TEXTO_SERVIDOR]
 
-Instala, configura e inicia Apache2 escuchando en 0.0.0.0:80 (HTTP).
+Instala, configura e inicia Apache escuchando en 0.0.0.0:80 (HTTP).
+Compatible con Amazon Linux 2023 y distribuciones basadas en Debian/Ubuntu.
 
 Opciones:
   -n, --name TEXTO   Texto mostrado en la página web (por defecto: "${DEFAULT_SERVER_NAME}")
@@ -110,17 +123,30 @@ check_os() {
     local id_lower="${ID:-}"
     local id_like_lower="${ID_LIKE:-}"
 
-    if [[ "$id_lower" != "debian" && "$id_lower" != "ubuntu" && "$id_like_lower" != *"debian"* && "$id_like_lower" != *"ubuntu"* ]]; then
-        error "Distribución no compatible (${PRETTY_NAME:-desconocida}). Se requiere Debian o Ubuntu."
+    if [[ "$id_lower" == "amzn" ]]; then
+        if ! command -v dnf >/dev/null 2>&1; then
+            error "Se detectó Amazon Linux, pero no se encontró 'dnf' (requerido para Amazon Linux 2023)."
+            exit 1
+        fi
+        OS_FAMILY="amzn"
+        APACHE_PKG="httpd"
+        APACHE_SERVICE="httpd"
+        APACHE_PROC="httpd"
+    elif [[ "$id_lower" == "debian" || "$id_lower" == "ubuntu" || "$id_like_lower" == *"debian"* || "$id_like_lower" == *"ubuntu"* ]]; then
+        if ! command -v apt-get >/dev/null 2>&1; then
+            error "No se encontró 'apt-get' en el sistema Debian/Ubuntu."
+            exit 1
+        fi
+        OS_FAMILY="debian"
+        APACHE_PKG="apache2"
+        APACHE_SERVICE="apache2"
+        APACHE_PROC="apache2"
+    else
+        error "Distribución no compatible (${PRETTY_NAME:-desconocida}). Se requiere Amazon Linux 2023, Debian o Ubuntu."
         exit 1
     fi
 
-    if ! command -v apt-get >/dev/null 2>&1; then
-        error "No se encontró 'apt-get'. Este script requiere un sistema basado en Debian/Ubuntu."
-        exit 1
-    fi
-
-    success "Sistema compatible detectado: ${PRETTY_NAME:-Linux}"
+    success "Sistema compatible detectado: ${PRETTY_NAME:-Linux} (familia: ${OS_FAMILY})"
 }
 
 check_root() {
@@ -160,12 +186,12 @@ check_port_80_conflict() {
         return 0
     fi
 
-    # Ignorar si el único proceso usando el puerto 80 es apache2
+    # Ignorar si el único proceso usando el puerto 80 es el propio Apache (httpd o apache2)
     local non_apache
-    non_apache="$(printf '%s\n' "$listeners" | grep -vi 'apache2' || true)"
+    non_apache="$(printf '%s\n' "$listeners" | grep -viE "${APACHE_PROC}" || true)"
 
     if [[ -n "$non_apache" ]]; then
-        error "El puerto TCP 80 ya está ocupado por otro proceso que no es Apache2:"
+        error "El puerto TCP 80 ya está ocupado por otro proceso que no es Apache (${APACHE_PROC}):"
         echo "$non_apache" >&2
         if command -v fuser >/dev/null 2>&1; then
             local pids
@@ -180,29 +206,61 @@ check_port_80_conflict() {
         exit 1
     fi
 
-    info "El puerto 80 ya está siendo utilizado por Apache2 (se reconfigurará de forma segura)."
+    info "El puerto 80 ya está siendo utilizado por ${APACHE_PROC} (se reconfigurará de forma segura)."
 }
 
 install_packages() {
-    info "Actualizando repositorios de paquetes (apt-get update)..."
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y
+    if [[ "$OS_FAMILY" == "amzn" ]]; then
+        info "Actualizando metadatos de repositorios (dnf makecache)..."
+        dnf makecache --refresh -y
 
-    local packages_to_install=()
-    if ! dpkg -s apache2 >/dev/null 2>&1; then
-        packages_to_install+=(apache2)
+        local packages_to_install=()
+        if ! rpm -q "$APACHE_PKG" >/dev/null 2>&1; then
+            packages_to_install+=("$APACHE_PKG")
+        else
+            success "Apache (httpd) ya está instalado."
+        fi
+
+        if ! command -v ss >/dev/null 2>&1; then
+            packages_to_install+=(iproute)
+        fi
+
+        if [[ ${#packages_to_install[@]} -gt 0 ]]; then
+            info "Instalando paquetes necesarios: ${packages_to_install[*]}..."
+            dnf install -y "${packages_to_install[@]}"
+            success "Paquetes instalados correctamente."
+        fi
+
+        # En Amazon Linux 2023 suele venir curl-minimal; instalar curl solo si no existe el comando
+        if ! command -v curl >/dev/null 2>&1; then
+            info "Instalando curl..."
+            dnf install -y --allowerasing curl
+        fi
     else
-        success "Apache2 ya está instalado."
-    fi
+        info "Actualizando repositorios de paquetes (apt-get update)..."
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y
 
-    if ! command -v curl >/dev/null 2>&1; then
-        packages_to_install+=(curl)
-    fi
+        local packages_to_install=()
+        if ! dpkg -s "$APACHE_PKG" >/dev/null 2>&1; then
+            packages_to_install+=("$APACHE_PKG")
+        else
+            success "Apache2 ya está instalado."
+        fi
 
-    if [[ ${#packages_to_install[@]} -gt 0 ]]; then
-        info "Instalando paquetes necesarios: ${packages_to_install[*]}..."
-        apt-get install -y "${packages_to_install[@]}"
-        success "Paquetes instalados correctamente."
+        if ! command -v curl >/dev/null 2>&1; then
+            packages_to_install+=(curl)
+        fi
+
+        if ! command -v ss >/dev/null 2>&1; then
+            packages_to_install+=(iproute2)
+        fi
+
+        if [[ ${#packages_to_install[@]} -gt 0 ]]; then
+            info "Instalando paquetes necesarios: ${packages_to_install[*]}..."
+            apt-get install -y "${packages_to_install[@]}"
+            success "Paquetes instalados correctamente."
+        fi
     fi
 }
 
@@ -261,31 +319,37 @@ deploy_web_files() {
 
     chown root:root "$TARGET_HTML"
     chmod 0644 "$TARGET_HTML"
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -F "$TARGET_HTML" >/dev/null 2>&1 || true
+    fi
+
     success "Página web desplegada en ${TARGET_HTML}."
 }
 
-configure_apache_ports() {
-    info "Configurando Apache2 para escuchar en 0.0.0.0:80..."
+ensure_listen_0_0_0_0_80() {
+    local conf_file="$1"
 
-    if [[ ! -f "$APACHE_PORTS_CONF" ]]; then
-        printf "Listen 0.0.0.0:80\n" > "$APACHE_PORTS_CONF"
-        success "Creado ${APACHE_PORTS_CONF} con Listen 0.0.0.0:80."
+    if [[ ! -f "$conf_file" ]]; then
+        printf "Listen 0.0.0.0:80\n" > "$conf_file"
+        success "Creado ${conf_file} con Listen 0.0.0.0:80."
         return 0
     fi
 
     # Respaldo único si no existe aún
-    if [[ ! -f "${APACHE_PORTS_CONF}.orig" ]]; then
-        cp "$APACHE_PORTS_CONF" "${APACHE_PORTS_CONF}.orig"
+    if [[ ! -f "${conf_file}.orig" ]]; then
+        cp "$conf_file" "${conf_file}.orig"
     fi
 
-    # Si ya existe exactamente Listen 0.0.0.0:80 y no hay otro Listen *:80 o Listen 80, no modificar
-    if grep -Eq '^[[:space:]]*Listen[[:space:]]+0\.0\.0\.0:80([[:space:]]|$)' "$APACHE_PORTS_CONF" \
-       && ! grep -Eq '^[[:space:]]*Listen[[:space:]]+(\*:|\[::\]:)?80([[:space:]]|$)' "$APACHE_PORTS_CONF"; then
-        success "La directiva Listen 0.0.0.0:80 ya está configurada."
+    local listen_count
+    listen_count="$(grep -Ec '^[[:space:]]*Listen[[:space:]]+0\.0\.0\.0:80([[:space:]]|$)' "$conf_file" || true)"
+
+    if [[ "$listen_count" -eq 1 ]] \
+       && ! grep -Eq '^[[:space:]]*Listen[[:space:]]+(\*:|\[::\]:)?80([[:space:]]|$)' "$conf_file"; then
+        success "La directiva Listen 0.0.0.0:80 ya está configurada en ${conf_file}."
         return 0
     fi
 
-    # Reemplazar Listen 80 / *:80 / [::]:80 por Listen 0.0.0.0:80 evitando duplicados
     awk '
         BEGIN { added = 0 }
         /^[[:space:]]*Listen[[:space:]]+(0\.0\.0\.0:|(\*:)|(\[::\]:))?80([[:space:]]|$)/ {
@@ -301,17 +365,65 @@ configure_apache_ports() {
                 print "Listen 0.0.0.0:80"
             }
         }
-    ' "$APACHE_PORTS_CONF" > "${APACHE_PORTS_CONF}.tmp"
+    ' "$conf_file" > "${conf_file}.tmp"
 
-    mv "${APACHE_PORTS_CONF}.tmp" "$APACHE_PORTS_CONF"
-    chmod 0644 "$APACHE_PORTS_CONF"
-    success "Configuración de puertos actualizada en ${APACHE_PORTS_CONF}."
+    mv "${conf_file}.tmp" "$conf_file"
+    chmod 0644 "$conf_file"
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -F "$conf_file" >/dev/null 2>&1 || true
+    fi
+
+    success "Configuración de escucha actualizada en ${conf_file} (Listen 0.0.0.0:80)."
 }
 
-configure_apache_site() {
-    info "Configurando VirtualHost HTTP en puerto 80..."
+configure_apache_amzn() {
+    info "Configurando httpd (Amazon Linux 2023) para escuchar en 0.0.0.0:80..."
+    ensure_listen_0_0_0_0_80 "$HTTPD_MAIN_CONF"
 
-    cat > "$APACHE_SITE_AVAIL" <<EOF
+    info "Configurando VirtualHost HTTP en puerto 80 (${HTTPD_SITE_CONF})..."
+    cat > "$HTTPD_SITE_CONF" <<EOF
+<VirtualHost *:80>
+    ServerAdmin webmaster@localhost
+    DocumentRoot ${WEB_ROOT}
+    DirectoryIndex index.html
+
+    <Directory ${WEB_ROOT}>
+        Options -Indexes +FollowSymLinks
+        AllowOverride None
+        Require all granted
+    </Directory>
+
+    ErrorLog logs/apache-webserver-error.log
+    CustomLog logs/apache-webserver-access.log combined
+</VirtualHost>
+EOF
+    chmod 0644 "$HTTPD_SITE_CONF"
+
+    # Configurar ServerName global solo si no existe ninguno, para evitar aviso AH00558
+    if ! grep -RqsE '^[[:space:]]*ServerName[[:space:]]+' "$HTTPD_MAIN_CONF" /etc/httpd/conf.d/*.conf 2>/dev/null; then
+        printf "ServerName localhost:80\n" > "$HTTPD_SERVERNAME_CONF"
+        chmod 0644 "$HTTPD_SERVERNAME_CONF"
+    fi
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -F /etc/httpd/conf.d/*.conf >/dev/null 2>&1 || true
+    fi
+
+    info "Validando sintaxis de configuración de httpd..."
+    if ! httpd -t; then
+        error "La validación de httpd (httpd -t) falló."
+        exit 1
+    fi
+    success "Sitio httpd configurado y validado correctamente."
+}
+
+configure_apache_debian() {
+    info "Configurando Apache2 (Debian/Ubuntu) para escuchar en 0.0.0.0:80..."
+    ensure_listen_0_0_0_0_80 "$APACHE2_PORTS_CONF"
+
+    info "Configurando VirtualHost HTTP en puerto 80 (${APACHE2_SITE_AVAIL})..."
+    cat > "$APACHE2_SITE_AVAIL" <<EOF
 <VirtualHost *:80>
     ServerAdmin webmaster@localhost
     DocumentRoot ${WEB_ROOT}
@@ -326,13 +438,13 @@ configure_apache_site() {
     CustomLog \${APACHE_LOG_DIR}/apache-webserver-access.log combined
 </VirtualHost>
 EOF
-    chmod 0644 "$APACHE_SITE_AVAIL"
+    chmod 0644 "$APACHE2_SITE_AVAIL"
 
     # Configurar ServerName global solo si no existe ninguno, para evitar aviso AH00558
     if ! grep -RqsE '^[[:space:]]*ServerName[[:space:]]+' /etc/apache2/apache2.conf /etc/apache2/conf-enabled/ 2>/dev/null; then
-        printf "ServerName localhost\n" > "$APACHE_GLOBAL_CONF"
-        chmod 0644 "$APACHE_GLOBAL_CONF"
-        a2enconf "${APACHE_GLOBAL_CONF_NAME}" >/dev/null
+        printf "ServerName localhost\n" > "$APACHE2_GLOBAL_CONF"
+        chmod 0644 "$APACHE2_GLOBAL_CONF"
+        a2enconf "${APACHE2_GLOBAL_CONF_NAME}" >/dev/null
     fi
 
     # Deshabilitar sitios por defecto (incluyendo SSL si existiera) sin tocar otras configs
@@ -343,7 +455,7 @@ EOF
         a2dissite default-ssl.conf >/dev/null
     fi
 
-    a2ensite "${APACHE_SITE_NAME}" >/dev/null
+    a2ensite "${APACHE2_SITE_NAME}" >/dev/null
 
     info "Validando sintaxis de configuración de Apache2..."
     if ! apache2ctl configtest; then
@@ -353,40 +465,58 @@ EOF
     success "Sitio Apache2 configurado y validado correctamente."
 }
 
+configure_apache() {
+    if [[ "$OS_FAMILY" == "amzn" ]]; then
+        configure_apache_amzn
+    else
+        configure_apache_debian
+    fi
+}
+
 start_and_enable_apache() {
-    # Comprobar de nuevo que nada distinto de apache2 haya ocupado el puerto 80
     check_port_80_conflict
 
-    info "Habilitando arranque automático de Apache2..."
-    systemctl enable apache2 >/dev/null
+    info "Habilitando arranque automático de ${APACHE_SERVICE}..."
+    systemctl enable "$APACHE_SERVICE" >/dev/null
 
-    info "Iniciando/reiniciando el servicio Apache2..."
-    if ! systemctl restart apache2; then
-        error "No se pudo iniciar/reiniciar el servicio Apache2."
+    info "Iniciando/reiniciando el servicio ${APACHE_SERVICE}..."
+    if ! systemctl restart "$APACHE_SERVICE"; then
+        error "No se pudo iniciar/reiniciar el servicio ${APACHE_SERVICE}."
         check_port_80_conflict || true
-        systemctl status apache2 --no-pager -l >&2 || true
+        systemctl status "$APACHE_SERVICE" --no-pager -l >&2 || true
         exit 1
     fi
 }
 
-verify_installation() {
-    info "Verificando estado del servicio Apache2..."
+get_machine_ips() {
+    local ips=""
+    if command -v hostname >/dev/null 2>&1; then
+        ips="$(hostname -I 2>/dev/null | xargs || true)"
+    fi
+    if [[ -z "$ips" ]] && command -v ip >/dev/null 2>&1; then
+        ips="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | xargs || true)"
+    fi
+    printf '%s' "$ips"
+}
 
-    if ! systemctl is-enabled --quiet apache2; then
-        error "Apache2 no quedó habilitado para arrancar al inicio del sistema."
+verify_installation() {
+    info "Verificando estado del servicio ${APACHE_SERVICE}..."
+
+    if ! systemctl is-enabled --quiet "$APACHE_SERVICE"; then
+        error "${APACHE_SERVICE} no quedó habilitado para arrancar al inicio del sistema."
         exit 1
     fi
 
-    if ! systemctl is-active --quiet apache2; then
-        error "El servicio Apache2 no está activo."
-        systemctl status apache2 --no-pager -l >&2 || true
+    if ! systemctl is-active --quiet "$APACHE_SERVICE"; then
+        error "El servicio ${APACHE_SERVICE} no está activo."
+        systemctl status "$APACHE_SERVICE" --no-pager -l >&2 || true
         exit 1
     fi
 
     local listeners
     listeners="$(get_port_80_listeners || true)"
     if [[ -z "$listeners" ]]; then
-        error "Apache2 está activo pero no se detecta ningún socket escuchando en el puerto 80."
+        error "${APACHE_SERVICE} está activo pero no se detecta ningún socket escuchando en el puerto 80."
         exit 1
     fi
 
@@ -394,7 +524,7 @@ verify_installation() {
         warn "Puerto 80 escuchando, pero verifica la interfaz detectada:"
         echo "$listeners"
     else
-        success "Apache2 escuchando correctamente en 0.0.0.0:80."
+        success "Apache (${APACHE_SERVICE}) escuchando correctamente en 0.0.0.0:80."
     fi
 
     if command -v curl >/dev/null 2>&1; then
@@ -409,15 +539,15 @@ verify_installation() {
     fi
 
     local ips
-    ips="$(hostname -I 2>/dev/null | xargs || true)"
+    ips="$(get_machine_ips)"
     echo ""
     success "Instalación completada correctamente."
     echo "------------------------------------------------------------"
-    echo "  Estado del servicio : activo y habilitado al arranque"
+    echo "  Servicio            : ${APACHE_SERVICE} (activo y habilitado al arranque)"
     echo "  Dirección de escucha: 0.0.0.0:80 (HTTP)"
     if [[ -n "$ips" ]]; then
-        for ip in $ips; do
-            echo "  URL de acceso       : http://${ip}"
+        for ip_addr in $ips; do
+            echo "  URL de acceso       : http://${ip_addr}"
         done
     else
         echo "  URL de acceso       : http://127.0.0.1"
@@ -434,8 +564,7 @@ main() {
     check_port_80_conflict
     install_packages
     deploy_web_files
-    configure_apache_ports
-    configure_apache_site
+    configure_apache
     start_and_enable_apache
     verify_installation
 }
